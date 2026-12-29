@@ -11,16 +11,16 @@ It runs on **both Windows and Linux** behind the same `Pointer` / `Memory` API. 
 
 ## Features
 
-- **Process attachment** — open a remote handle / file descriptor by executable name (`Pointer.getBaseAddress(String)`), or by name + PID for ambiguous matches (`Pointer.getBaseAddress(String, int)`). `Pointer` implements `AutoCloseable`, so the handle is released on `close()`.
+- **Process attachment** — open a remote handle / file descriptor by executable name (`Pointer.getBaseAddress(String)`), or by name + PID for ambiguous matches (`Pointer.getBaseAddress(String, int)`). `Pointer` implements `AutoCloseable`, and each open copy shares ownership of the session.
 - **Module base resolution** — locate the in-memory base address of a loaded module / mapped binary.
 - **Module enumeration** — `ProcessUtil.listModules(pid)` returns every loaded module with name, full path, base address and size (cross-platform).
 - **Typed read/write** — `byte`, `short`, `int`, `long`, `float`, `double`. Endianness is configurable per `Pointer` via `withByteOrder(ByteOrder)`.
-- **Bulk I/O & strings** — `readBytes` / `writeBytes` for raw buffers; `readString` / `writeString` for NUL-terminated or fixed-length strings in any `Charset`.
+- **Bulk I/O & strings** — raw buffers and text. See [string limitations](#bulk-io-and-strings) before choosing a charset.
 - **Pointer chains** — dereference 64-bit *and* 32-bit pointers, chain offsets fluently with `copy()`, `add()`, `indirect64()`, `indirect32()`.
 - **Signature (AOB) scanning** — locate an address inside the target's memory using a byte pattern + mask (`"xx?xx??x"`). **Cross-platform**: same API on Windows and Linux.
 - **Write into protected memory** — `Pointer.force()` returns a sibling pointer whose writes bypass page protection. On Windows the dance flips the affected pages to `PAGE_EXECUTE_READWRITE`, performs the write, then restores the original protection (e.g. patching `.text`). On Linux it is a no-op because `/proc/<pid>/mem` already ignores page protection for `CAP_SYS_PTRACE` callers.
-- **Memory protection & allocation** — wrappers for `VirtualProtectEx`, `VirtualAllocEx`, `VirtualFreeEx`, `VirtualQueryEx` on Windows (production-ready). On **Linux x86_64** the same operations are emulated by injecting an `mprotect`/`mmap`/`munmap` syscall into the target via `ptrace` — **experimental**; see the [dedicated section](#memory-protection-and-allocation) for caveats. `queryProtection` works reliably on both backends without injection (reads `/proc/<pid>/maps` on Linux).
-- **Embedding-friendly error handling** — every failure raises an exception from the `Mem4JException` hierarchy. No more `System.exit(-1)` or `MessageBox` pop-ups.
+- **Memory protection & allocation** — wrappers for `VirtualProtectEx`, `VirtualAllocEx`, `VirtualFreeEx`, `VirtualQueryEx` on Windows. On **Linux x86_64** the same operations are emulated by injecting an `mprotect`/`mmap`/`munmap` syscall into the target via `ptrace` — **experimental**; see the [dedicated section](#memory-protection-and-allocation) for caveats. `queryProtection` works reliably on both backends without injection (reads `/proc/<pid>/maps` on Linux).
+- **Error handling** — the library exposes a `Mem4JException` hierarchy. Some operations return a boolean instead. See [known limitations](#known-limitations).
 
 ---
 
@@ -38,7 +38,7 @@ It runs on **both Windows and Linux** behind the same `Pointer` / `Memory` API. 
 
 ## Installation
 
-Mem4J is published through [JitPack](https://jitpack.io), which builds artifacts directly from this GitHub repository on demand.
+The Maven and Gradle examples use the published [1.0.2 release](https://github.com/ChristopherProject/Mem4J/releases/tag/1.0.2) through [JitPack](https://jitpack.io). The Maven project version on this development branch is `1.0.3-SNAPSHOT`. This is an unreleased local build. The JitPack branch identifier is `master-SNAPSHOT`.
 
 ```xml
 <properties>
@@ -75,7 +75,7 @@ dependencies {
 }
 ```
 
-You can also pin to a branch (e.g. `master-SNAPSHOT`) or a specific commit hash — see the [JitPack docs](https://docs.jitpack.io/) for details.
+For a reproducible build, pin a release tag or a specific commit. See the [JitPack docs](https://docs.jitpack.io/).
 
 ---
 
@@ -157,7 +157,7 @@ try (Pointer base = Pointer.getBaseAddress(/* "game.exe" on Windows, "game" on L
 }
 ```
 
-so the OS handle is always released when you leave the block.
+The block closes the root pointer. Other references may keep the underlying session open.
 
 ### Attaching to a process
 
@@ -201,13 +201,14 @@ The `offset` parameter is honoured for its full `long` range — earlier version
 
 ### Bulk I/O and strings
 
+`readString` stops at the first zero byte. It can truncate text in UTF-16LE and UTF-16BE, even when the input contains no NUL character. `writeString` does not append a terminator.
+
 ```java
 Pointer p = base.copy().add(0x1000);
 
 byte[] header = p.readBytes(64);
 
 String name = p.copy().add(0x100).readString(32);                            // UTF-8, NUL-terminated
-String wide = p.copy().add(0x100).readString(32, StandardCharsets.UTF_16LE);
 
 p.copy().add(0x200).writeBytes(new byte[]{ 0x48, 0x65, 0x6C, 0x6C, 0x6F });
 p.copy().add(0x200).writeString("Hello");
@@ -296,7 +297,7 @@ na.free(base.getSession(), cave, 0);
 
 Implementation:
 
-- **Windows:** thin wrappers over `VirtualProtectEx`, `VirtualAllocEx`, `VirtualFreeEx`, `VirtualQueryEx`. Production-ready.
+- **Windows:** thin wrappers over `VirtualProtectEx`, `VirtualAllocEx`, `VirtualFreeEx`, `VirtualQueryEx`.
 - **Linux x86_64 — *experimental*:** `protect` / `allocate` / `free` are implemented by **ptrace syscall injection**: the library `PTRACE_ATTACH`es the target, saves its registers and the instruction bytes at the current `RIP`, patches in `syscall; int3`, sets up `RAX` and the SysV ABI registers for `mprotect(2)` / `mmap(2)` / `munmap(2)`, runs to the breakpoint, reads the return value out of `RAX`, restores everything and detaches. The end-to-end round-trip is **not yet covered by automated tests** (the integration test is marked `@Disabled` because the injection helper is currently sensitive to the CPU state the target is in when `PTRACE_ATTACH` stops it — e.g. nested in an interrupted `nanosleep` — and can deadlock waiting for the `int3` trap). Treat this code path as experimental until a hardened version lands. `queryProtection` does **not** need injection and works reliably.
 - **Other Linux architectures (ARM64, etc.):** `protect` / `allocate` / `free` throw `UnsupportedOperationException`. Pull requests welcome.
 
@@ -401,7 +402,7 @@ The mutating fluent methods (`add`, `indirect64`, `indirect32`, `withByteOrder`,
 
 - Run the JVM elevated ("Run as administrator"). Without it `Shell32.IsUserAnAdmin()` returns false and Mem4J throws `PrivilegeException`.
 - Targets protected by anti-tamper drivers, Protected Process Light (PPL), or third-party anticheat will reject `OpenProcess` with `ERROR_ACCESS_DENIED` — Mem4J cannot bypass that.
-- `Pointer.force()` is the only safe way to write into a read-only or executable mapping on Windows; the dance flips protection to `PAGE_EXECUTE_READWRITE`, performs the write, then restores the original protection.
+- A change to page permissions can have side effects. A successful return is no guarantee of application-level consistency.
 
 ---
 
@@ -493,7 +494,11 @@ The read/write primitives map to fixed-width writes/reads in the target process,
 
 ---
 
-## Limitations & caveats
+## Known limitations
+
+- `Memory.readMemory` and `Memory.writeMemory` create temporary copies. Their release can depend on the JVM cleaner, so closing the root alone does not guarantee immediate cleanup.
+- `Memory.writeMemory` can return normally after a lower-level operation reports failure. A normal return does not confirm success.
+- `readString` can truncate multibyte text. See [Bulk I/O and strings](#bulk-io-and-strings).
 
 - **macOS is not yet supported.** Only Windows and Linux backends ship; the abstraction layer was designed to accept a third backend without source-level changes (`NativeAccess.get()` already inspects `com.sun.jna.Platform`). A Mach-backed `MacOSAccess` (using `task_for_pid` + `mach_vm_read_overwrite` / `mach_vm_protect` / `mach_vm_allocate`) is on the roadmap and welcomes contributors with access to macOS hardware — implementing it speculatively without a real Mac to test against would ship code that almost certainly misbehaves on real systems.
 - **No anti-cheat / kernel bypass.** Memory access goes through documented OS APIs. On Windows, anti-tamper drivers and Protected Process Light (PPL) reject `OpenProcess` with `ERROR_ACCESS_DENIED`. On Linux, processes marked non-dumpable or owned by another user without `CAP_SYS_PTRACE` cannot be opened. Mem4J also does not attempt to hide its own debugger-like activity (ptrace traces, handle counts, etc.) — targets that actively look for that pattern can detect it.
@@ -514,30 +519,25 @@ Artifacts land in `target/`: the runtime jar, a sources jar and a Javadoc jar (t
 
 ## Testing
 
-Mem4J ships a JUnit 5 integration test suite under `src/test/java/it/adrian/code/Mem4JTests.java`. Tests exercise the active backend against the running JVM (and a short-lived `sleep` child for the ptrace injection round-trip) — there is no mock layer, every assertion is end-to-end against real kernel memory.
+The JUnit 5 suite includes platform-independent unit tests and conditional integration tests. Run the complete suite as a normal user.
 
 ```bash
-mvn -B test
+mvn -B clean package
 ```
 
-The suite is privilege-aware:
+The unit tests cover reference counting, exception diagnostics and module metadata with local fixtures. They run on both operating systems without privileges. To run just these tests, use `mvn -B "-Dtest=*Test" test`.
 
-- Tests that need `/proc/<pid>/mem` or ptrace use JUnit's `Assumptions.assumeTrue` to **skip cleanly** when the JVM is not privileged. They never `fail` on an unprivileged machine.
-- Windows-specific tests are gated with `@EnabledOnOs(OS.WINDOWS)`; Linux-specific tests with `@EnabledOnOs(OS.LINUX)`.
-- The `mmap`/`mprotect`/`munmap` round-trip via ptrace injection is currently marked `@Disabled` because the helper deadlocks against targets attached mid-`nanosleep` — see [Memory protection and allocation](#memory-protection-and-allocation) for context. The test body also asserts `amd64`/`x86_64` via `assumeTrue`, so it will additionally skip on other Linux architectures once the `@Disabled` is removed.
+The integration tests in [Mem4JTests.java](src/test/java/it/adrian/code/Mem4JTests.java) include Linux-only cases and assumptions about the environment. The experimental Linux round trip remains disabled because it can hang. A skipped case provides no evidence that the feature works on that runner.
 
-Counted today: **11 tests, 1 skipped** (the ptrace round-trip). All other Linux integration tests pass on a privileged JVM.
+### Reading the results
 
-For local development on Linux:
+| Report | Local path after a successful package build |
+| --- | --- |
+| Per-suite results, failures, errors and skips | `target/surefire-reports/TEST-*.xml` |
+| Line and branch coverage by class | `target/site/jacoco/index.html` |
+| Machine-readable coverage | `target/site/jacoco/jacoco.xml` |
 
-```bash
-sudo mvn -B test
-# or, without sudo, after granting CAP_SYS_PTRACE to the JVM once
-sudo setcap cap_sys_ptrace+ep "$(realpath "$(which java)")"
-mvn -B test
-```
-
-CI runs `mvn -B test` on both `ubuntu-latest` and `windows-latest`, so the matrix exercises whichever backend matches the runner.
+GitHub Actions attaches separate `test-reports-ubuntu-latest` and `test-reports-windows-latest` artifacts to each run. If tests fail before the package phase, only the available test reports are uploaded. Coverage reflects the tests executed on that operating system.
 
 ---
 
