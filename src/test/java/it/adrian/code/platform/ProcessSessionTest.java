@@ -3,7 +3,10 @@ package it.adrian.code.platform;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -35,24 +38,33 @@ class ProcessSessionTest {
     }
 
     @Test
-    void concurrentOwnersReportExactlyOneFinalRelease() throws Exception {
+    void extraReleaseCannotLeaveANegativeCount() {
+        assertEquals(0, session.release());
+        session.release();
+        assertEquals(0, session.referenceCount());
+    }
+
+    @Test
+    void concurrentOwnersObserveEachCountExactlyOnce() throws Exception {
         int owners = 8;
         for (int i = 1; i < owners; i++) {
             session.retain();
         }
-        ExecutorService pool = Executors.newFixedThreadPool(4);
+        CyclicBarrier start = new CyclicBarrier(owners);
+        ExecutorService pool = Executors.newFixedThreadPool(owners);
         try {
             List<Future<Integer>> remaining = new ArrayList<>();
             for (int i = 0; i < owners; i++) {
-                remaining.add(pool.submit(session::release));
+                remaining.add(pool.submit(() -> {
+                    start.await(10, TimeUnit.SECONDS);
+                    return session.release();
+                }));
             }
-            int finalReleases = 0;
+            Set<Integer> counts = new HashSet<>();
             for (Future<Integer> result : remaining) {
-                if (result.get(5, TimeUnit.SECONDS) == 0) {
-                    finalReleases++;
-                }
+                counts.add(result.get(15, TimeUnit.SECONDS));
             }
-            assertEquals(1, finalReleases);
+            assertEquals(Set.of(0, 1, 2, 3, 4, 5, 6, 7), counts);
             assertEquals(0, session.referenceCount());
         } finally {
             pool.shutdownNow();
